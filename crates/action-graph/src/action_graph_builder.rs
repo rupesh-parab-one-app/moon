@@ -144,6 +144,9 @@ pub struct ActionGraphBuilder<'query> {
     ignored_dependents: FxHashSet<Target>,
     passthrough_targets: FxHashSet<Target>,
     primary_targets: FxHashSet<Target>,
+    // Directly affected primaries assigned to another CI shard.
+    // Relation-only dependents are not in this set.
+    foreign_affected_primaries: FxHashSet<Target>,
 
     // Serial ordering edges added by `try_link_requirements`. Tracked so the
     // serial subtree walk doesn't follow them as if they were real dependency
@@ -171,6 +174,7 @@ impl<'query> ActionGraphBuilder<'query> {
             ignored_dependents: FxHashSet::default(),
             passthrough_targets: FxHashSet::default(),
             primary_targets: FxHashSet::default(),
+            foreign_affected_primaries: FxHashSet::default(),
             serial_edges: FxHashSet::default(),
             changed_files: None,
             workspace_graph,
@@ -643,6 +647,8 @@ impl<'query> ActionGraphBuilder<'query> {
             }
         }
 
+        self.foreign_affected_primaries.clear();
+
         // Now partition the tasks list based on the job information
         if let Some(job_index) = reqs.job
             && let Some(job_total) = reqs.job_total
@@ -670,6 +676,15 @@ impl<'query> ActionGraphBuilder<'query> {
                 tasks = new_tasks;
             }
 
+            let skip_candidates: FxHashSet<Target> = match &self.affected {
+                Some(affected) if !reqs.skip_affected => tasks
+                    .iter()
+                    .filter(|task| affected.is_task_marked_ignoring_relations(task))
+                    .map(|task| task.target.clone())
+                    .collect(),
+                _ => tasks.iter().map(|task| task.target.clone()).collect(),
+            };
+
             // Then slice and partition the tasks based on the job index and total
             let size = tasks.len().div_ceil(job_total);
             let (start, stop) =
@@ -693,6 +708,12 @@ impl<'query> ActionGraphBuilder<'query> {
                     tasks = tasks[start..].to_vec();
                 }
             }
+
+            let owned: FxHashSet<Target> = tasks.iter().map(|task| task.target.clone()).collect();
+            self.foreign_affected_primaries = skip_candidates
+                .into_iter()
+                .filter(|target| !owned.contains(target))
+                .collect();
 
             partition.size = Some(size);
         }
@@ -816,6 +837,10 @@ impl<'query> ActionGraphBuilder<'query> {
                 .internal_resolve_tasks_from_target(&dep_target, true)
                 .await?
             {
+                if self.foreign_affected_primaries.contains(&dep_task.target) {
+                    continue;
+                }
+
                 // Dependent chains reset the marker, so that deep scopes
                 // keep cascading through transitive dependents
                 let mut dep_state = state.clone();

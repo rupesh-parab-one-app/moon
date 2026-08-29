@@ -1,0 +1,7 @@
+dependsOn: ['base']
+
+tasks:
+  test-small-ci:
+    command: 'test'
+    deps: ['base:build']
+    inputs: ['src.txt']

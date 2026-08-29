@@ -3991,6 +3991,86 @@ mod action_graph_builder {
             assert_eq!(context.primary_targets.len(), 2);
             assert_snapshot!(graph.to_dot());
         }
+
+        async fn shard_owner_targets(
+            changed: &[&str],
+            job: Option<usize>,
+            job_total: Option<usize>,
+            skip_affected: bool,
+        ) -> Vec<String> {
+            let sandbox = create_sandbox("shard-owner");
+            let mut container = ActionGraphContainer::new(sandbox.path());
+            let wg = container.create_workspace_graph().await;
+            let mut builder = container.create_builder(wg.clone()).await;
+
+            builder.mock_affected(
+                FxHashSet::from_iter(
+                    changed
+                        .iter()
+                        .map(|path| WorkspaceRelativePathBuf::from(*path)),
+                ),
+                |affected| {
+                    affected.set_scopes(UpstreamScope::Deep, DownstreamScope::Direct);
+                },
+            );
+
+            builder
+                .run_tasks(
+                    vec![
+                        TargetLocator::Qualified(Target::parse("base:build").unwrap()),
+                        TargetLocator::Qualified(Target::parse("app:test-small-ci").unwrap()),
+                    ],
+                    RunRequirements {
+                        dependencies: UpstreamScope::Deep,
+                        dependents: DownstreamScope::Direct,
+                        include_relations: true,
+                        job,
+                        job_total,
+                        skip_affected,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+
+            let (_, graph) = builder.build();
+
+            extract_run_task_targets(graph)
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn skips_foreign_affected_primary_on_dependent_expansion() {
+            let both = ["base/src.txt", "app/src.txt"];
+
+            assert_eq!(
+                shard_owner_targets(&both, None, None, false).await,
+                ["app:test-small-ci", "base:build"]
+            );
+            assert_eq!(
+                shard_owner_targets(&both, Some(0), Some(2), false).await,
+                ["base:build"]
+            );
+            assert_eq!(
+                shard_owner_targets(&both, Some(1), Some(2), false).await,
+                ["app:test-small-ci", "base:build"]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn still_expands_relation_only_dependents_on_the_owner_shard() {
+            assert_eq!(
+                shard_owner_targets(&["base/src.txt"], Some(0), Some(2), false).await,
+                ["app:test-small-ci", "base:build"]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn skips_foreign_primary_when_affected_checks_are_disabled() {
+            assert_eq!(
+                shard_owner_targets(&[], Some(0), Some(2), true).await,
+                ["base:build"]
+            );
+        }
     }
 
     mod setup_env {
